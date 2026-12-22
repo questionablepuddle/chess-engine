@@ -1,5 +1,6 @@
 #include "evaluate.h"
 #include <algorithm>
+#include <cstdlib>
 
 // ============================================================
 // Piece-square tables (from white's perspective, rank 1 at bottom)
@@ -106,601 +107,317 @@ inline TaperedScore pst(Color c, PieceType pt, Square s) {
 }
 
 // ============================================================
-// Color square masks
+// Helpers
 // ============================================================
+
 // Dark squares: (file + rank) % 2 == 0 → a1, c1, e1, g1, b2, ...
-static constexpr Bitboard DarkSquares  = 0x55AA55AA55AA55AAULL;
-static constexpr Bitboard LightSquares = 0xAA55AA55AA55AA55ULL;
+static constexpr Bitboard DarkSquares  = 0xAA55AA55AA55AA55ULL;
+static constexpr Bitboard LightSquares = 0x55AA55AA55AA55AAULL;
+static constexpr Bitboard FileA = 0x0101010101010101ULL;
+static constexpr Bitboard FileH = 0x8080808080808080ULL;
 
-// ============================================================
-// Pawn structure evaluation
-// ============================================================
-
-// Rank-indexed passed pawn bonus (from advancing side's perspective, rank=0..7)
-static const int PassedPawnBonus[8] = { 0, 0, 0, 10, 20, 40, 70, 120 };
-
-static TaperedScore evalPawns(const Position& pos) {
-    TaperedScore score;
-    bool isEndgame = pos.nonPawnMaterial() < 2000;
-
-    for (Color c : {WHITE, BLACK}) {
-        Color them = ~c;
-        Bitboard pawns     = pos.pieces(c, PAWN);
-        Bitboard theirPawns = pos.pieces(them, PAWN);
-        int sign = (c == WHITE) ? 1 : -1;
-
-        Bitboard pp = pawns;
-        while (pp) {
-            Square s = popLSB(pp);
-            File f = fileOf(s);
-            Rank r = rankOf(s);
-
-            // Passed pawn: no enemy pawns ahead on same or adjacent files
-            Bitboard ahead = (c == WHITE)
-                ? (FileBB[f] | (f > 0 ? FileBB[f-1] : 0) | (f < 7 ? FileBB[f+1] : 0))
-                  & ~((1ULL << (s+1)) - 1) & ~squareBB(s)
-                : (FileBB[f] | (f > 0 ? FileBB[f-1] : 0) | (f < 7 ? FileBB[f+1] : 0))
-                  & ((1ULL << s) - 1);
-            bool passed = !(theirPawns & ahead);
-            if (passed) {
-                int rank = (c == WHITE) ? r : 7 - r;
-                int bonus = PassedPawnBonus[rank];
-                score += TaperedScore{sign * bonus / 2, sign * bonus};
-
-                // King protecting passed pawn in endgame
-                if (isEndgame && bonus > 0) {
-                    Square ksq = pos.kingSquare(c);
-                    if (chebyshev(ksq, s) <= 1)
-                        score += TaperedScore{0, sign * 20};
-                }
-            }
-
-            // Doubled pawn: another friendly pawn on same file
-            bool doubled = popcount(pawns & FileBB[f]) > 1;
-            if (doubled) score += TaperedScore{sign * -11, sign * -56};
-
-            // Isolated pawn: no friendly pawns on adjacent files
-            bool isolated = !((f > 0 ? pos.pieces(c, PAWN) & FileBB[f-1] : 0)
-                           |   (f < 7 ? pos.pieces(c, PAWN) & FileBB[f+1] : 0));
-            if (isolated) score += TaperedScore{sign * -5, sign * -15};
-        }
-    }
-    return score;
+static inline Bitboard fileMask(int f)     { return FileA << f; }
+static inline Bitboard adjacentFiles(int f) {
+    return (f > 0 ? fileMask(f - 1) : 0) | (f < 7 ? fileMask(f + 1) : 0);
+}
+// All squares on ranks strictly in front of rank r, from colour c's point of view
+static inline Bitboard ranksAhead(Color c, int r) {
+    if (c == WHITE) return r >= 7 ? 0 : ~0ULL << (8 * (r + 1));
+    return r <= 0 ? 0 : ~0ULL >> (8 * (8 - r));
+}
+static inline Bitboard pawnAttacksBB(Color c, Bitboard pawns) {
+    return c == WHITE ? ((pawns & ~FileA) << 7) | ((pawns & ~FileH) << 9)
+                      : ((pawns & ~FileA) >> 9) | ((pawns & ~FileH) >> 7);
+}
+static inline int relRank(Color c, Square s) { return c == WHITE ? rankOf(s) : 7 - rankOf(s); }
+static inline int manhattan(Square a, Square b) {
+    return std::abs(fileOf(a) - fileOf(b)) + std::abs(rankOf(a) - rankOf(b));
+}
+// 0 in the four centre squares … 6 in a corner
+static inline int centreDistance(Square s) {
+    int f = fileOf(s), r = rankOf(s);
+    return std::max(3 - f, f - 4) + std::max(3 - r, r - 4);
 }
 
 // ============================================================
-// Mobility — flat bonus per available square (attack bitboards, not legal moves)
-// Knight: +4cp/sq, Bishop: +3cp/sq, Rook: +2cp/sq, Queen: +1cp/sq
+// Tunable weights
 // ============================================================
 
-static TaperedScore evalMobility(const Position& pos) {
-    TaperedScore score;
-    Bitboard occ = pos.pieces();
+static const TaperedScore MobilityWeight[PIECE_TYPE_NB] = {
+    S(0,0), S(0,0), S(4,4), S(5,5), S(2,4), S(1,2), S(0,0)
+};
+static const int PassedMg[8] = { 0,  2,  5, 10, 20, 35,  55, 0 };
+static const int PassedEg[8] = { 0,  5, 10, 20, 40, 70, 110, 0 };
+static const int PassedKingWeight[8] = { 0, 0, 0, 1, 2, 3, 4, 0 };
 
-    for (Color c : {WHITE, BLACK}) {
-        int sign = (c == WHITE) ? 1 : -1;
-        Bitboard own = pos.pieces(c);
+static const TaperedScore Doubled       = S(-10, -20);
+static const TaperedScore Isolated      = S(-10, -12);
+static const TaperedScore Connected     = S(  7,   7);
+static const TaperedScore BishopPair    = S( 30,  45);
+static const TaperedScore BadBishopPawn = S( -2,  -4);
+static const TaperedScore RookOpen      = S( 25,  10);
+static const TaperedScore RookSemiOpen  = S( 12,   6);
+static const TaperedScore RookOn7th     = S( 10,  25);
+static const TaperedScore KnightOutpost = S( 25,  15);
 
-        Bitboard knights = pos.pieces(c, KNIGHT);
-        while (knights) {
-            Square s = popLSB(knights);
-            int mob = popcount(BB::KnightAttacks[s] & ~own);
-            score += TaperedScore{sign * mob * 4, sign * mob * 4};
-        }
-        Bitboard bishops = pos.pieces(c, BISHOP);
-        while (bishops) {
-            Square s = popLSB(bishops);
-            int mob = popcount(BB::bishopAttacks(s, occ) & ~own);
-            score += TaperedScore{sign * mob * 3, sign * mob * 3};
-        }
-        Bitboard rooks = pos.pieces(c, ROOK);
-        while (rooks) {
-            Square s = popLSB(rooks);
-            int mob = popcount(BB::rookAttacks(s, occ) & ~own);
-            score += TaperedScore{sign * mob * 2, sign * mob * 2};
-        }
-        Bitboard queens = pos.pieces(c, QUEEN);
-        while (queens) {
-            Square s = popLSB(queens);
-            int mob = popcount(BB::queenAttacks(s, occ) & ~own);
-            score += TaperedScore{sign * mob, sign * mob};
-        }
-    }
+// Threats are deliberately small: who can actually win material is the job of
+// the search (quiescence resolves every capture).  These terms only say "this
+// piece is under pressure and will cost time".
+static const TaperedScore ThreatByPawn  = S(-35, -25);
+static const TaperedScore ThreatByMinor = S(-25, -20);
+static const TaperedScore HangingPiece  = S(-30, -25);
+static const TaperedScore HangingPawn   = S( -5, -12);
 
-    return score;
-}
+static const int KingAttackWeight[PIECE_TYPE_NB] = { 0, 0, 2, 2, 3, 5, 0 };
 
 // ============================================================
-// Piece coordination — passivity penalties and structural bonuses
+// The evaluation
 // ============================================================
 
-static TaperedScore evalPieceCoordination(const Position& pos) {
-    TaperedScore score;
-
-    for (Color c : {WHITE, BLACK}) {
-        int sign = (c == WHITE) ? 1 : -1;
-
-        // Knight on back rank penalty (-20cp each)
-        Bitboard backRank = (c == WHITE) ? RankBB[RANK_1] : RankBB[RANK_8];
-        int knightsBack = popcount(pos.pieces(c, KNIGHT) & backRank);
-        score += TaperedScore{sign * -20 * knightsBack, sign * -20 * knightsBack};
-
-        // Bishop blocked by own pawns on same color square (-15cp per pawn)
-        Bitboard bishops = pos.pieces(c, BISHOP);
-        while (bishops) {
-            Square s = popLSB(bishops);
-            Bitboard colorMask = (squareBB(s) & LightSquares) ? LightSquares : DarkSquares;
-            int blockedPawns = popcount(pos.pieces(c, PAWN) & colorMask);
-            score += TaperedScore{sign * -15 * blockedPawns, sign * -15 * blockedPawns};
-        }
-    }
-
-    return score;
-}
-
-// ============================================================
-// Rook evaluation — open files and connectivity
-// ============================================================
-
-static TaperedScore evalRooks(const Position& pos) {
-    TaperedScore score;
-    Bitboard occ = pos.pieces();
-
-    for (Color c : {WHITE, BLACK}) {
-        int sign = (c == WHITE) ? 1 : -1;
-        Bitboard rooks = pos.pieces(c, ROOK);
-        Bitboard allRooks = rooks;
-
-        while (rooks) {
-            Square s = popLSB(rooks);
-            File f = fileOf(s);
-            bool no_own_pawn  = !(pos.pieces(c, PAWN) & FileBB[f]);
-            bool no_their_pawn = !(pos.pieces(~c, PAWN) & FileBB[f]);
-            if (no_own_pawn && no_their_pawn)
-                score += TaperedScore{sign * 20, sign * 20}; // open file
-            else if (no_own_pawn)
-                score += TaperedScore{sign * 10, sign * 10}; // semi-open file
-        }
-
-        // Connected rooks: same rank or file, no pieces between (count each pair once)
-        Bitboard r1bb = allRooks;
-        while (r1bb) {
-            Square r1 = popLSB(r1bb);
-            Bitboard r2bb = r1bb; // only rooks with higher square index → each pair once
-            while (r2bb) {
-                Square r2 = popLSB(r2bb);
-                if ((rankOf(r1) == rankOf(r2) || fileOf(r1) == fileOf(r2)) &&
-                    !(BB::Between[r1][r2] & occ)) {
-                    score += TaperedScore{sign * 15, sign * 15};
-                }
-            }
-        }
-    }
-    return score;
-}
-
-// ============================================================
-// Bishop pair
-// ============================================================
-
-static TaperedScore evalBishopPair(const Position& pos) {
-    TaperedScore score;
-    for (Color c : {WHITE, BLACK}) {
-        int sign = (c == WHITE) ? 1 : -1;
-        if (pos.count(c, BISHOP) >= 2)
-            score += TaperedScore{sign * 22, sign * 30};
-    }
-    return score;
-}
-
-// ============================================================
-// King safety — quadratic attacker penalty + pawn shield + endgame activity
-// ============================================================
-
-// Penalty indexed by number of distinct enemy pieces attacking king zone (capped at 5)
-static const int KingDangerPenalty[6] = { 0, 10, 30, 70, 130, 200 };
-
-static TaperedScore evalKingSafety(const Position& pos) {
-    TaperedScore score;
-    Bitboard occ = pos.pieces();
-    bool isEndgame = pos.nonPawnMaterial() < 2000;
-
-    for (Color c : {WHITE, BLACK}) {
-        int sign = (c == WHITE) ? 1 : -1;
-        Square ksq = pos.kingSquare(c);
-        File kf = fileOf(ksq);
-        Rank kr = rankOf(ksq);
-
-        if (!isEndgame) {
-            // Count distinct enemy pieces (excluding pawns) attacking king zone
-            Bitboard kingZone = BB::KingAttacks[ksq] | squareBB(ksq);
-            Bitboard attackingPieces = 0;
-            Bitboard zone = kingZone;
-            while (zone) {
-                Square sq = popLSB(zone);
-                attackingPieces |= (pos.attackersTo(sq, occ) & pos.pieces(~c)
-                                    & ~pos.pieces(~c, PAWN));
-            }
-            int numAttackers = std::min(popcount(attackingPieces), 5);
-            score += TaperedScore{sign * -KingDangerPenalty[numAttackers], 0};
-
-            // Pawn shield on kingside (king on f/g/h files)
-            if (kf >= FILE_F) {
-                Bitboard shieldRanks = (c == WHITE)
-                    ? (RankBB[std::min(7, kr+1)] | RankBB[std::min(7, kr+2)])
-                    : (RankBB[std::max(0, kr-1)] | RankBB[std::max(0, kr-2)]);
-                Bitboard shieldFiles = FileBB[FILE_F] | FileBB[FILE_G] | FileBB[FILE_H];
-                int shieldCount = popcount(pos.pieces(c, PAWN) & shieldRanks & shieldFiles);
-                score += TaperedScore{sign * shieldCount * 15, 0};
-            }
-
-            // Open file near king penalty
-            for (int df = -1; df <= 1; df++) {
-                int nf = kf + df;
-                if (nf < 0 || nf > 7) continue;
-                if (!(pos.pieces(c, PAWN) & FileBB[nf]))
-                    score += TaperedScore{sign * -10, 0};
-            }
-        } else {
-            // Endgame: reward king activity (centralization)
-            int dist = std::max(std::abs(kf - 3), std::abs((int)kr - 3));
-            int actBonus = std::max(0, (4 - dist) * 8);
-            score += TaperedScore{0, sign * actBonus};
-        }
-    }
-    return score;
-}
-
-// ============================================================
-// Threat detection — penalize hanging and poorly-defended pieces
-// Uses simple attacker/defender counts (consistent with SEE logic)
-// ============================================================
-
-static TaperedScore evalThreats(const Position& pos) {
-    TaperedScore score;
-    Bitboard occ = pos.pieces();
-
-    for (Color c : {WHITE, BLACK}) {
-        int sign = (c == WHITE) ? 1 : -1;
-        Color them = ~c;
-
-        for (int pt = PAWN; pt <= QUEEN; pt++) {
-            PieceType ptype = PieceType(pt);
-            int pieceVal = PieceValue[ptype];
-            Bitboard pcs = pos.pieces(c, ptype);
-
-            while (pcs) {
-                Square s = popLSB(pcs);
-                Bitboard enemyAttackers = pos.attackersTo(s, occ) & pos.pieces(them);
-                if (!enemyAttackers) continue;
-
-                // Find cheapest enemy attacker value
-                int cheapestVal = 0;
-                for (int ept = PAWN; ept <= KING; ept++) {
-                    if (enemyAttackers & pos.pieces(them, PieceType(ept))) {
-                        cheapestVal = PieceValue[ept];
-                        break;
-                    }
-                }
-
-                Bitboard defenders = pos.attackersTo(s, occ) & pos.pieces(c);
-
-                if (!defenders && cheapestVal < pieceVal) {
-                    // Hanging: attacked by lower-value piece, no defence
-                    score += TaperedScore{sign * -(pieceVal * 80 / 100),
-                                          sign * -(pieceVal * 80 / 100)};
-                } else if (defenders && cheapestVal < pieceVal) {
-                    // Defended but losing exchange (attacker worth less)
-                    score += TaperedScore{sign * -(pieceVal * 20 / 100),
-                                          sign * -(pieceVal * 20 / 100)};
-                }
-            }
-        }
-    }
-    return score;
-}
-
-// ============================================================
-// Main evaluation
-// ============================================================
-
-int evaluate(const Position& pos) {
-    Color us = pos.sideToMove();
-
-    // Compute game phase
-    int phase = 0;
-    for (int pt = KNIGHT; pt <= QUEEN; pt++)
-        phase += PhaseWeights[pt] * pos.count(PieceType(pt));
-    phase = std::min(phase, MAX_PHASE);
-
-    TaperedScore score;
-
-    // Material + PST
-    for (Color c : {WHITE, BLACK}) {
-        int sign = (c == WHITE) ? 1 : -1;
-        for (int pt = PAWN; pt <= QUEEN; pt++) {
-            PieceType ptype = PieceType(pt);
-            int cnt = pos.count(c, ptype);
-            score += TaperedScore{sign * cnt * MaterialValue[ptype].mg,
-                                  sign * cnt * MaterialValue[ptype].eg};
-        }
-        for (int pt = PAWN; pt <= KING; pt++) {
-            PieceType ptype = PieceType(pt);
-            Bitboard bb = pos.pieces(c, ptype);
-            while (bb) {
-                Square s = popLSB(bb);
-                TaperedScore p = pst(c, ptype, s);
-                score.mg += sign * p.mg;
-                score.eg += sign * p.eg;
-            }
-        }
-    }
-
-    // Structural terms
-    score += evalPawns(pos);
-    score += evalMobility(pos);
-    score += evalPieceCoordination(pos);
-    score += evalRooks(pos);
-    score += evalBishopPair(pos);
-    score += evalKingSafety(pos);
-    score += evalThreats(pos);
-
-    // Taper
-    int mg_weight = phase;
-    int eg_weight = MAX_PHASE - phase;
-    int total = (score.mg * mg_weight + score.eg * eg_weight) / MAX_PHASE;
-
-    // Tempo bonus
-    total += (us == WHITE) ? TEMPO : -TEMPO;
-
-    // Return from perspective of side to move
-    return (us == WHITE) ? total : -total;
-}
-
-int evaluateDetailed(const Position& pos, EvalInfo& info) {
-    Color us = pos.sideToMove();
+static int evalImpl(const Position& pos, EvalInfo& info) {
+    const Color us = pos.sideToMove();
+    const Bitboard occ = pos.pieces();
 
     int phase = 0;
     for (int pt = KNIGHT; pt <= QUEEN; pt++)
         phase += PhaseWeights[pt] * pos.count(PieceType(pt));
     info.phase = std::min(phase, MAX_PHASE);
 
-    Bitboard occ = pos.pieces();
-    bool isEndgame = pos.nonPawnMaterial() < 2000;
+    Bitboard pawnAtk[2], attacked[2], attackedNoKing[2], attackedByMinor[2];
+    int kingAttackers[2] = {0, 0}, kingAttackUnits[2] = {0, 0};
+    Bitboard kingZone[2];
 
     for (int ci = 0; ci < 2; ci++) {
         Color c = Color(ci);
-        Color them = ~c;
+        pawnAtk[ci] = pawnAttacksBB(c, pos.pieces(c, PAWN));
+        Square ksq = pos.kingSquare(c);
+        Bitboard zone = BB::KingAttacks[ksq] | squareBB(ksq);
+        zone |= (c == WHITE) ? zone << 8 : zone >> 8;
+        kingZone[ci] = zone;
+        info.material[ci] = info.psqt[ci] = info.mobility[ci] = info.pawns[ci] = {};
+        info.kingSafety[ci] = info.rooks[ci] = info.bishops[ci] = {};
+        info.threats[ci] = info.coordination[ci] = {};
+    }
 
-        // Material
-        info.material[ci] = {};
-        for (int pt = PAWN; pt <= QUEEN; pt++) {
-            PieceType ptype = PieceType(pt);
-            int cnt = pos.count(c, ptype);
-            info.material[ci].mg += cnt * MaterialValue[ptype].mg;
-            info.material[ci].eg += cnt * MaterialValue[ptype].eg;
-        }
+    // ---- Pass 1: material, PST, mobility, piece terms, attack maps ----
+    for (int ci = 0; ci < 2; ci++) {
+        const Color c = Color(ci), them = ~c;
+        const Bitboard own = pos.pieces(c);
+        const Bitboard ourPawns = pos.pieces(c, PAWN), theirPawns = pos.pieces(them, PAWN);
+        const Bitboard mobilityArea = ~own & ~pawnAtk[them];
+        const Bitboard theirZone = kingZone[them];
 
-        // PST
-        info.psqt[ci] = {};
+        attackedNoKing[ci] = pawnAtk[ci];
+        attackedByMinor[ci] = 0;
+
         for (int pt = PAWN; pt <= KING; pt++) {
-            PieceType ptype = PieceType(pt);
+            const PieceType ptype = PieceType(pt);
             Bitboard bb = pos.pieces(c, ptype);
+            if (pt != KING) {
+                int cnt = popcount(bb);
+                info.material[ci].mg += cnt * MaterialValue[pt].mg;
+                info.material[ci].eg += cnt * MaterialValue[pt].eg;
+            }
             while (bb) {
                 Square s = popLSB(bb);
-                TaperedScore p = pst(c, ptype, s);
-                info.psqt[ci].mg += p.mg;
-                info.psqt[ci].eg += p.eg;
-            }
-        }
+                info.psqt[ci] += pst(c, ptype, s);
+                if (pt == PAWN || pt == KING) continue;
 
-        // Pawns
-        info.pawns[ci] = {};
-        {
-            Bitboard pawns      = pos.pieces(c, PAWN);
-            Bitboard theirPawns = pos.pieces(them, PAWN);
-            Bitboard pp = pawns;
-            while (pp) {
-                Square s = popLSB(pp);
-                File f = fileOf(s);
-                Rank r = rankOf(s);
-                Bitboard ahead = (c == WHITE)
-                    ? (FileBB[f] | (f > 0 ? FileBB[f-1] : 0) | (f < 7 ? FileBB[f+1] : 0))
-                      & ~((1ULL << (s+1)) - 1) & ~squareBB(s)
-                    : (FileBB[f] | (f > 0 ? FileBB[f-1] : 0) | (f < 7 ? FileBB[f+1] : 0))
-                      & ((1ULL << s) - 1);
-                bool passed = !(theirPawns & ahead);
-                if (passed) {
-                    int rank = (c == WHITE) ? r : 7 - r;
-                    int bonus = PassedPawnBonus[rank];
-                    info.pawns[ci].mg += bonus / 2;
-                    info.pawns[ci].eg += bonus;
-                    if (isEndgame && bonus > 0) {
-                        Square ksq = pos.kingSquare(c);
-                        if (chebyshev(ksq, s) <= 1)
-                            info.pawns[ci].eg += 20;
-                    }
+                Bitboard atk = BB::attacks(ptype, s, occ);
+                attackedNoKing[ci] |= atk;
+                if (pt <= BISHOP) attackedByMinor[ci] |= atk;
+
+                int mob = popcount(atk & mobilityArea);
+                info.mobility[ci].mg += mob * MobilityWeight[pt].mg;
+                info.mobility[ci].eg += mob * MobilityWeight[pt].eg;
+
+                if (atk & theirZone) {
+                    kingAttackers[ci]++;
+                    kingAttackUnits[ci] += KingAttackWeight[pt];
                 }
-                bool doubled = popcount(pawns & FileBB[f]) > 1;
-                if (doubled) { info.pawns[ci].mg += -11; info.pawns[ci].eg += -56; }
-                bool isolated = !((f > 0 ? pos.pieces(c, PAWN) & FileBB[f-1] : 0)
-                               |   (f < 7 ? pos.pieces(c, PAWN) & FileBB[f+1] : 0));
-                if (isolated) { info.pawns[ci].mg += -5; info.pawns[ci].eg += -15; }
-            }
-        }
 
-        // Mobility (flat per-square bonuses)
-        info.mobility[ci] = {};
-        {
-            Bitboard own = pos.pieces(c);
-            Bitboard knights = pos.pieces(c, KNIGHT);
-            while (knights) {
-                Square s = popLSB(knights);
-                int mob = popcount(BB::KnightAttacks[s] & ~own);
-                info.mobility[ci].mg += mob * 4;
-                info.mobility[ci].eg += mob * 4;
-            }
-            Bitboard bishops = pos.pieces(c, BISHOP);
-            while (bishops) {
-                Square s = popLSB(bishops);
-                int mob = popcount(BB::bishopAttacks(s, occ) & ~own);
-                info.mobility[ci].mg += mob * 3;
-                info.mobility[ci].eg += mob * 3;
-            }
-            Bitboard rooks = pos.pieces(c, ROOK);
-            while (rooks) {
-                Square s = popLSB(rooks);
-                int mob = popcount(BB::rookAttacks(s, occ) & ~own);
-                info.mobility[ci].mg += mob * 2;
-                info.mobility[ci].eg += mob * 2;
-            }
-            Bitboard queens = pos.pieces(c, QUEEN);
-            while (queens) {
-                Square s = popLSB(queens);
-                int mob = popcount(BB::queenAttacks(s, occ) & ~own);
-                info.mobility[ci].mg += mob;
-                info.mobility[ci].eg += mob;
-            }
-        }
-
-        // Rooks
-        info.rooks[ci] = {};
-        {
-            Bitboard rooks = pos.pieces(c, ROOK);
-            Bitboard allRooks = rooks;
-            while (rooks) {
-                Square s = popLSB(rooks);
-                File f = fileOf(s);
-                bool no_own   = !(pos.pieces(c, PAWN) & FileBB[f]);
-                bool no_their = !(pos.pieces(them, PAWN) & FileBB[f]);
-                if (no_own && no_their) { info.rooks[ci].mg += 20; info.rooks[ci].eg += 20; }
-                else if (no_own)        { info.rooks[ci].mg += 10; info.rooks[ci].eg += 10; }
-            }
-            Bitboard r1bb = allRooks;
-            while (r1bb) {
-                Square r1 = popLSB(r1bb);
-                Bitboard r2bb = r1bb;
-                while (r2bb) {
-                    Square r2 = popLSB(r2bb);
-                    if ((rankOf(r1) == rankOf(r2) || fileOf(r1) == fileOf(r2)) &&
-                        !(BB::Between[r1][r2] & occ)) {
-                        info.rooks[ci].mg += 15;
-                        info.rooks[ci].eg += 15;
-                    }
+                const int f = fileOf(s);
+                if (pt == ROOK) {
+                    if (!(ourPawns & fileMask(f)))
+                        info.rooks[ci] += (theirPawns & fileMask(f)) ? RookSemiOpen : RookOpen;
+                    if (relRank(c, s) == 6
+                        && (relRank(c, pos.kingSquare(them)) == 7
+                            || (theirPawns & RankBB[c == WHITE ? RANK_7 : RANK_2])))
+                        info.rooks[ci] += RookOn7th;
+                } else if (pt == BISHOP) {
+                    Bitboard colour = (squareBB(s) & LightSquares) ? LightSquares : DarkSquares;
+                    int n = popcount(ourPawns & colour);
+                    info.bishops[ci].mg += n * BadBishopPawn.mg;
+                    info.bishops[ci].eg += n * BadBishopPawn.eg;
+                } else if (pt == KNIGHT) {
+                    int rr = relRank(c, s);
+                    if (rr >= 3 && rr <= 5 && (pawnAtk[ci] & squareBB(s))
+                        && !(theirPawns & adjacentFiles(f) & ranksAhead(c, rankOf(s))))
+                        info.coordination[ci] += KnightOutpost;
                 }
             }
         }
+        if (pos.count(c, BISHOP) >= 2) info.bishops[ci] += BishopPair;
+        attacked[ci] = attackedNoKing[ci] | BB::KingAttacks[pos.kingSquare(c)];
+    }
 
-        // Bishop pair
-        info.bishops[ci] = {};
-        if (pos.count(c, BISHOP) >= 2) {
-            info.bishops[ci].mg += 22;
-            info.bishops[ci].eg += 30;
-        }
+    // ---- Pass 2: pawns, king safety, threats ----
+    for (int ci = 0; ci < 2; ci++) {
+        const Color c = Color(ci), them = ~c;
+        const int ti = ci ^ 1;
+        const Bitboard ourPawns = pos.pieces(c, PAWN), theirPawns = pos.pieces(them, PAWN);
+        const Square ourK = pos.kingSquare(c), theirK = pos.kingSquare(them);
 
-        // King safety
-        info.kingSafety[ci] = {};
-        {
-            Square ksq = pos.kingSquare(c);
-            File kf = fileOf(ksq);
-            Rank kr = rankOf(ksq);
-            if (!isEndgame) {
-                Bitboard kingZone = BB::KingAttacks[ksq] | squareBB(ksq);
-                Bitboard attackingPieces = 0;
-                Bitboard zone = kingZone;
-                while (zone) {
-                    Square sq = popLSB(zone);
-                    attackingPieces |= (pos.attackersTo(sq, occ) & pos.pieces(them)
-                                        & ~pos.pieces(them, PAWN));
+        // -- Pawn structure --
+        Bitboard pp = ourPawns;
+        while (pp) {
+            Square s = popLSB(pp);
+            const int f = fileOf(s), r = rankOf(s), rr = relRank(c, s);
+            const Bitboard ahead = ranksAhead(c, r);
+
+            if (ourPawns & fileMask(f) & ahead) info.pawns[ci] += Doubled;
+
+            if (!(ourPawns & adjacentFiles(f)))
+                info.pawns[ci] += Isolated;
+            else if ((pawnAtk[ci] & squareBB(s)) || (ourPawns & adjacentFiles(f) & RankBB[r]))
+                info.pawns[ci] += Connected;
+
+            if (!(theirPawns & (fileMask(f) | adjacentFiles(f)) & ahead)) {
+                // Passed pawn
+                int mg = PassedMg[rr], eg = PassedEg[rr];
+                Square stop = Square(int(s) + (c == WHITE ? 8 : -8));
+                eg += (chebyshev(theirK, stop) * 4 - chebyshev(ourK, stop) * 2) * PassedKingWeight[rr];
+                if (pawnAtk[ci] & squareBB(s)) eg += 5 + 3 * rr;          // protected passer
+                if (pos.pieceOn(stop) == NO_PIECE) {
+                    eg += 4 * rr;                                          // free to advance
+                    if (!(attacked[ti] & squareBB(stop)) || (attacked[ci] & squareBB(stop)))
+                        eg += 6 * rr;                                      // ...and safely
+                } else if (colorOf(pos.pieceOn(stop)) == them) {
+                    eg -= eg / 3;                                          // blockaded
                 }
-                int numAttackers = std::min(popcount(attackingPieces), 5);
-                info.kingSafety[ci].mg += -KingDangerPenalty[numAttackers];
-                if (kf >= FILE_F) {
-                    Bitboard shieldRanks = (c == WHITE)
-                        ? (RankBB[std::min(7, kr+1)] | RankBB[std::min(7, kr+2)])
-                        : (RankBB[std::max(0, kr-1)] | RankBB[std::max(0, kr-2)]);
-                    Bitboard shieldFiles = FileBB[FILE_F] | FileBB[FILE_G] | FileBB[FILE_H];
-                    int shieldCount = popcount(pos.pieces(c, PAWN) & shieldRanks & shieldFiles);
-                    info.kingSafety[ci].mg += shieldCount * 15;
+
+                // Rule of the square: in a pawn ending, a passer the enemy
+                // king cannot catch is as good as a queen.
+                if (pos.nonPawnMaterial(them) == 0 && !(pos.pieces(c) & fileMask(f) & ahead)) {
+                    Square promo = makeSquare(File(f), c == WHITE ? RANK_8 : RANK_1);
+                    int pawnDist = std::min(5, 7 - rr);
+                    int kingDist = chebyshev(theirK, promo) - (us == them ? 1 : 0);
+                    if (kingDist > pawnDist) eg += 600 - 40 * pawnDist;
                 }
-                for (int df = -1; df <= 1; df++) {
-                    int nf = kf + df;
-                    if (nf < 0 || nf > 7) continue;
-                    if (!(pos.pieces(c, PAWN) & FileBB[nf]))
-                        info.kingSafety[ci].mg += -10;
-                }
-            } else {
-                int dist = std::max(std::abs(kf - 3), std::abs((int)kr - 3));
-                info.kingSafety[ci].eg += std::max(0, (4 - dist) * 8);
+                info.pawns[ci].mg += mg;
+                info.pawns[ci].eg += eg;
             }
         }
 
-        // Piece coordination
-        info.coordination[ci] = {};
+        // -- King safety (middlegame) --
         {
-            Bitboard backRank = (c == WHITE) ? RankBB[RANK_1] : RankBB[RANK_8];
-            int knightsBack = popcount(pos.pieces(c, KNIGHT) & backRank);
-            info.coordination[ci].mg += -20 * knightsBack;
-            info.coordination[ci].eg += -20 * knightsBack;
+            const int kf = fileOf(ourK), kr = rankOf(ourK);
+            int shelter = 0;
+            for (int f = std::max(0, kf - 1); f <= std::min(7, kf + 1); f++) {
+                Bitboard mine = ourPawns & fileMask(f) & (ranksAhead(c, kr) | RankBB[kr]);
+                if (!mine) {
+                    shelter -= (theirPawns & fileMask(f)) ? 22 : 36;   // semi-open / open file
+                } else {
+                    Square front = (c == WHITE) ? Square(lsb(mine)) : Square(msb(mine));
+                    int d = std::abs(int(rankOf(front)) - kr);
+                    shelter -= (d <= 1) ? 0 : (d == 2) ? 8 : 18;
+                }
+            }
+            info.kingSafety[ci].mg += shelter;
 
-            Bitboard bishops = pos.pieces(c, BISHOP);
-            while (bishops) {
-                Square s = popLSB(bishops);
-                Bitboard colorMask = (squareBB(s) & LightSquares) ? LightSquares : DarkSquares;
-                int blocked = popcount(pos.pieces(c, PAWN) & colorMask);
-                info.coordination[ci].mg += -15 * blocked;
-                info.coordination[ci].eg += -15 * blocked;
+            if (kingAttackers[ti] >= 2) {
+                Bitboard weak = BB::KingAttacks[ourK] & attacked[ti] & ~attackedNoKing[ci];
+                int units = kingAttackUnits[ti] + 2 * popcount(weak);
+                int danger = std::min(600, units * units * 6 / 5);
+                if (!pos.pieces(them, QUEEN)) danger /= 3;
+                info.kingSafety[ci].mg -= danger;
             }
         }
 
-        // Threats
-        info.threats[ci] = {};
+        // -- Threats against our pieces --
         {
-            for (int pt = PAWN; pt <= QUEEN; pt++) {
-                PieceType ptype = PieceType(pt);
-                int pieceVal = PieceValue[ptype];
-                Bitboard pcs = pos.pieces(c, ptype);
-                while (pcs) {
-                    Square s = popLSB(pcs);
-                    Bitboard enemyAttackers = pos.attackersTo(s, occ) & pos.pieces(them);
-                    if (!enemyAttackers) continue;
-                    int cheapestVal = 0;
-                    for (int ept = PAWN; ept <= KING; ept++) {
-                        if (enemyAttackers & pos.pieces(them, PieceType(ept))) {
-                            cheapestVal = PieceValue[ept];
-                            break;
-                        }
-                    }
-                    Bitboard defenders = pos.attackersTo(s, occ) & pos.pieces(c);
-                    if (!defenders && cheapestVal < pieceVal) {
-                        info.threats[ci].mg += -(pieceVal * 80 / 100);
-                        info.threats[ci].eg += -(pieceVal * 80 / 100);
-                    } else if (defenders && cheapestVal < pieceVal) {
-                        info.threats[ci].mg += -(pieceVal * 20 / 100);
-                        info.threats[ci].eg += -(pieceVal * 20 / 100);
-                    }
-                }
-            }
+            const Bitboard pieces = pos.pieces(c) & ~ourPawns & ~squareBB(ourK);
+            int n = popcount(pieces & pawnAtk[ti]);
+            info.threats[ci].mg += n * ThreatByPawn.mg;
+            info.threats[ci].eg += n * ThreatByPawn.eg;
+
+            n = popcount((pos.pieces(c, ROOK) | pos.pieces(c, QUEEN)) & attackedByMinor[ti] & ~pawnAtk[ti]);
+            info.threats[ci].mg += n * ThreatByMinor.mg;
+            info.threats[ci].eg += n * ThreatByMinor.eg;
+
+            const Bitboard undefended = attacked[ti] & ~attacked[ci];
+            n = popcount(pieces & undefended & ~pawnAtk[ti]);
+            info.threats[ci].mg += n * HangingPiece.mg;
+            info.threats[ci].eg += n * HangingPiece.eg;
+
+            n = popcount(ourPawns & undefended);
+            info.threats[ci].mg += n * HangingPawn.mg;
+            info.threats[ci].eg += n * HangingPawn.eg;
         }
     }
 
-    // Build total score (WHITE=positive, BLACK negated)
+    // ---- Endgame knowledge ----
+    const int npm[2]   = { pos.nonPawnMaterial(WHITE), pos.nonPawnMaterial(BLACK) };
+    const int pawns[2] = { pos.count(WHITE, PAWN), pos.count(BLACK, PAWN) };
+    const int matBal   = npm[0] + 100 * pawns[0] - npm[1] - 100 * pawns[1];
+    const Color strong = matBal >= 0 ? WHITE : BLACK;
+    const Color weak   = ~strong;
+
+    // Mop-up: with a decisive material edge against a lone (or nearly lone)
+    // king, push it to the edge and bring our king next to it.
+    if (pawns[weak] == 0 && npm[strong] >= npm[weak] + 450) {
+        const Square wk = pos.kingSquare(weak), sk = pos.kingSquare(strong);
+        int drive = centreDistance(wk);
+        if (npm[strong] == PieceValue[BISHOP] + PieceValue[KNIGHT] && npm[weak] == 0 && pawns[strong] == 0) {
+            // K+B+N: only the corners of the bishop's colour are mating corners
+            bool light = (pos.pieces(strong, BISHOP) & LightSquares) != 0;
+            Square c1 = light ? SQ_H1 : SQ_A1, c2 = light ? SQ_A8 : SQ_H8;
+            drive = 2 * (7 - std::min(chebyshev(wk, c1), chebyshev(wk, c2)));
+        }
+        info.coordination[strong].eg += 20 * drive + 8 * (14 - manhattan(wk, sk));
+    }
+
+    // ---- Combine ----
     TaperedScore total;
     for (int ci = 0; ci < 2; ci++) {
-        int sign = (ci == 0) ? 1 : -1;
-        total.mg += sign * (info.material[ci].mg + info.psqt[ci].mg + info.pawns[ci].mg
-                          + info.mobility[ci].mg + info.rooks[ci].mg
-                          + info.bishops[ci].mg + info.kingSafety[ci].mg
-                          + info.coordination[ci].mg + info.threats[ci].mg);
-        total.eg += sign * (info.material[ci].eg + info.psqt[ci].eg + info.pawns[ci].eg
-                          + info.mobility[ci].eg + info.rooks[ci].eg
-                          + info.bishops[ci].eg + info.kingSafety[ci].eg
-                          + info.coordination[ci].eg + info.threats[ci].eg);
+        TaperedScore side = info.material[ci] + info.psqt[ci] + info.pawns[ci]
+                          + info.mobility[ci] + info.rooks[ci] + info.bishops[ci]
+                          + info.kingSafety[ci] + info.coordination[ci] + info.threats[ci];
+        if (ci == 0) total += side; else total -= side;
+    }
+    int result = (total.mg * info.phase + total.eg * (MAX_PHASE - info.phase)) / MAX_PHASE;
+
+    // ---- Drawish endings: material that cannot force a win is scaled down ----
+    {
+        const Color lead = result >= 0 ? WHITE : BLACK;
+        const Color trail = ~lead;
+        int scale = 64;
+        if (pawns[lead] == 0) {
+            if (npm[lead] == 2 * PieceValue[KNIGHT] && pos.count(lead, KNIGHT) == 2 && pawns[trail] == 0)
+                scale = 4;                                   // K+N+N cannot force mate
+            else if (npm[lead] - npm[trail] <= 350 && npm[lead] < 1300)
+                scale = 8;                                   // e.g. R v B, R+B v R, minor v nothing
+        } else if (npm[WHITE] == PieceValue[BISHOP] && npm[BLACK] == PieceValue[BISHOP]
+                   && pos.count(WHITE, BISHOP) == 1 && pos.count(BLACK, BISHOP) == 1
+                   && bool(pos.pieces(WHITE, BISHOP) & LightSquares)
+                      != bool(pos.pieces(BLACK, BISHOP) & LightSquares)) {
+            scale = 32;                                      // opposite-coloured bishops
+        }
+        result = result * scale / 64;
     }
 
-    int mg_weight = info.phase;
-    int eg_weight = MAX_PHASE - info.phase;
-    int result = (total.mg * mg_weight + total.eg * eg_weight) / MAX_PHASE;
+    // The closer the 50-move rule, the less an advantage is worth
+    result = result * (200 - std::min(100, pos.halfMoveClock())) / 200;
+
     result += (us == WHITE) ? TEMPO : -TEMPO;
     return (us == WHITE) ? result : -result;
+}
+
+int evaluate(const Position& pos) {
+    EvalInfo info;
+    return evalImpl(pos, info);
+}
+
+int evaluateDetailed(const Position& pos, EvalInfo& info) {
+    return evalImpl(pos, info);
 }

@@ -68,7 +68,7 @@ void TranspositionTable::clear() {
 }
 
 void TranspositionTable::newSearch() {
-    generation_ = (generation_ + 4) & 0xFC; // 6 bits for generation
+    generation_ = (generation_ + 1) & 0x3F; // 6-bit generation counter
 }
 
 // ============================================================
@@ -77,14 +77,15 @@ void TranspositionTable::newSearch() {
 // ============================================================
 
 int TranspositionTable::scoreToTT(int score, int ply) {
-    if (score >= MATE_IN_MAX_PLY)  return score + ply;
-    if (score <= -MATE_IN_MAX_PLY) return score - ply;
+    // Mate scores and tablebase scores are both "distance from root" scores
+    if (score >= TB_WIN_IN_MAX_PLY)  return score + ply;
+    if (score <= -TB_WIN_IN_MAX_PLY) return score - ply;
     return score;
 }
 
 int TranspositionTable::scoreFromTT(int score, int ply) {
-    if (score >= MATE_IN_MAX_PLY)  return score - ply;
-    if (score <= -MATE_IN_MAX_PLY) return score + ply;
+    if (score >= TB_WIN_IN_MAX_PLY)  return score - ply;
+    if (score <= -TB_WIN_IN_MAX_PLY) return score + ply;
     return score;
 }
 
@@ -124,19 +125,24 @@ void TranspositionTable::store(Key key, int ply, int score, int eval,
 
     TTEntry* replace = nullptr;
     int      replace_priority = INT32_MAX;
+    bool     sameKey = false;
 
     for (int i = 0; i < 4; i++) {
         TTEntry& e = cluster->entries[i];
 
-        // Empty slot or same key — use it
-        if (e.bound() == BOUND_NONE || e.key64 == key) {
+        if (e.bound() != BOUND_NONE && e.key64 == key) {
             replace = &e;
+            sameKey = true;
             break;
         }
+        if (e.bound() == BOUND_NONE) {
+            if (replace_priority != INT32_MIN) { replace = &e; replace_priority = INT32_MIN; }
+            continue;
+        }
 
-        // Priority = depth - 2 * age_penalty
+        // Least valuable entry: shallow and from an old search
         int age_diff = (generation_ - e.generation()) & 0x3F;
-        int priority = e.depth8() - age_diff * 2;
+        int priority = e.depth8() - age_diff * 8;
         if (priority < replace_priority) {
             replace_priority = priority;
             replace = &e;
@@ -145,19 +151,29 @@ void TranspositionTable::store(Key key, int ply, int score, int eval,
 
     assert(replace != nullptr);
 
-    // Don't overwrite a deeper same-key entry with an UPPER bound
-    // (it would lose exact/lower info)
-    if (bound == BOUND_UPPER && replace->key64 == key
-        && replace->depth8() > depth + 2
-        && replace->generation() == generation_)
-        return;
+    if (sameKey) {
+        // Keep the known best move when the new search did not find one
+        if (move.isNone()) {
+            // leave move16 untouched
+        } else {
+            replace->encode(move);
+        }
+        // A much shallower result (e.g. from quiescence) carries less
+        // information than the deep entry already stored for this position,
+        // so the deep entry is kept and only its age is refreshed.
+        if (bound != BOUND_EXACT && depth + 4 <= replace->depth8()) {
+            replace->genBound = uint8_t((generation_ << 2) | uint8_t(replace->bound()));
+            return;
+        }
+    } else {
+        replace->key64 = key;
+        replace->encode(move);
+    }
 
-    replace->key64   = key;
-    replace->score   = int16_t(scoreToTT(score, ply));
-    replace->eval    = int16_t(eval);
-    replace->depth   = int8_t(std::clamp(depth, -127, 127));
-    replace->genBound = uint8_t(generation_ | uint8_t(bound));
-    replace->encode(move);
+    replace->score    = int16_t(scoreToTT(score, ply));
+    replace->eval     = int16_t(eval);
+    replace->depth    = int8_t(std::clamp(depth, -127, 127));
+    replace->genBound = uint8_t((generation_ << 2) | uint8_t(bound));
 }
 
 // ============================================================

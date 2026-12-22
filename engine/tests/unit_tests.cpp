@@ -6,6 +6,7 @@
 #include <iostream>
 #include <cassert>
 #include <string>
+#include <cctype>
 
 static int passed = 0, failed = 0;
 
@@ -312,6 +313,170 @@ bool test_tt_basic() {
 // Main
 // ============================================================
 
+// ============================================================
+// Regression tests for the search-facing position API
+// ============================================================
+
+static const char* RegressionFens[] = {
+    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+    "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+    "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+    "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+    "8/7p/p5pb/4k3/P1pPn3/8/P5PP/1rB2RK1 b - d3 0 28",
+    "r7/2p2kpp/p1P1p1n1/P1p5/1bP1pP1P/1r2K1P1/8/8 w - - 1 32",
+    "4k3/1P6/8/8/8/8/6p1/4K2R w K - 0 1",
+    nullptr
+};
+
+static bool inList(const MoveList& l, Move m) {
+    for (int i = 0; i < l.size; i++) if (l.moves[i] == m) return true;
+    return false;
+}
+
+// Strip a move down to what the transposition table keeps (16 bits)
+static Move ttRoundTrip(Move m) {
+    TTEntry e{};
+    e.encode(m);
+    return e.move();
+}
+
+static bool walkResolve(Position& pos, int depth, uint64_t& rng) {
+    MoveList all, caps, quiets;
+    generateAllMoves(pos, all);
+    generateCaptures(pos, caps);
+    generateQuiets(pos, quiets);
+
+    // tactical + quiet generation is an exact partition of all moves
+    if (caps.size + quiets.size != all.size) return false;
+    for (int i = 0; i < caps.size; i++) {
+        Move m = caps.moves[i];
+        if (!inList(all, m) || inList(quiets, m)) return false;
+        if (!m.isCapture() && !(m.isPromotion() && m.promotion() == QUEEN)) return false;
+    }
+    for (int i = 0; i < quiets.size; i++)
+        if (!inList(all, quiets.moves[i]) || quiets.moves[i].isCapture()) return false;
+
+    // Arbitrary 16-bit values resolve either to nothing or to a move the
+    // generator also produces (this is what filters stale TT/killer moves).
+    for (int i = 0; i < 400; i++) {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        TTEntry e{};
+        e.move16 = uint16_t(rng);
+        Move r = pos.resolveMove(e.move());
+        if (!r.isNone() && !inList(all, r)) return false;
+    }
+    // Same check for full moves taken from a different position
+    static Move foreign[64]; static int nForeign = 0;
+    for (int i = 0; i < nForeign; i++) {
+        Move r = pos.resolveMove(foreign[i]);
+        if (!r.isNone() && !inList(all, r)) return false;
+    }
+
+    for (int i = 0; i < all.size; i++) {
+        Move m = all.moves[i];
+        if (pos.resolveMove(m) != m) return false;                 // identity on generator moves
+        if (pos.resolveMove(ttRoundTrip(m)) != m) return false;    // survives the TT
+        if (!pos.isLegal(m)) continue;
+
+        foreign[(rng >> 20) & 63] = m; if (nForeign < 64) nForeign++;
+
+        bool predicted = pos.givesCheck(m);
+        StateInfo si;
+        pos.makeMove(m, si);
+        bool ok = (pos.isInCheck() == predicted) && (pos.key() == pos.computeKey());
+        if (ok && depth > 1) ok = walkResolve(pos, depth - 1, rng);
+        pos.unmakeMove(m);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool test_move_resolution() {
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    for (int i = 0; RegressionFens[i]; i++) {
+        Position pos;
+        StateInfo si;
+        pos.setFen(RegressionFens[i], si);
+        ASSERT(walkResolve(pos, 3, rng));
+    }
+    return true;
+}
+
+bool test_repetition() {
+    static StateInfo st[16];
+    Position pos;
+    pos.setFen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", st[0]);
+    const Move line[] = {
+        makeMove(SQ_G1, SQ_F3, W_KNIGHT), makeMove(SQ_G8, SQ_F6, B_KNIGHT),
+        makeMove(SQ_F3, SQ_G1, W_KNIGHT), makeMove(SQ_F6, SQ_G8, B_KNIGHT),
+    };
+    for (int i = 0; i < 4; i++) {
+        ASSERT(!pos.isRepetition(2));
+        pos.makeMove(line[i], st[i + 1]);
+    }
+    ASSERT(pos.isRepetition(2));       // start position has occurred twice
+    ASSERT(pos.isDraw());
+    return true;
+}
+
+bool test_insufficient_material() {
+    Position pos; StateInfo si;
+    pos.setFen("8/8/4k3/8/8/3KN3/8/8 w - - 0 1", si);   ASSERT(pos.insufficientMaterial());
+    pos.setFen("8/8/4k3/8/8/3KP3/8/8 w - - 0 1", si);   ASSERT(!pos.insufficientMaterial());
+    pos.setFen("8/8/4k3/8/8/3KR3/8/8 w - - 0 1", si);   ASSERT(!pos.insufficientMaterial());
+    return true;
+}
+
+// Mirror a FEN top-to-bottom and swap the colours
+static std::string mirrorFen(const std::string& fen) {
+    std::string parts[6]; int n = 0; std::string cur;
+    for (char ch : fen) { if (ch == ' ') { parts[n++] = cur; cur.clear(); } else cur += ch; }
+    parts[n++] = cur;
+    std::string ranks[8]; int r = 0;
+    for (char ch : parts[0]) { if (ch == '/') r++; else ranks[r] += ch; }
+    std::string board;
+    for (int i = 7; i >= 0; i--) {
+        for (char ch : ranks[i])
+            board += std::isalpha(static_cast<unsigned char>(ch))
+                   ? char(std::islower(static_cast<unsigned char>(ch)) ? std::toupper(ch) : std::tolower(ch)) : ch;
+        if (i) board += '/';
+    }
+    std::string castle;
+    for (char ch : parts[2])
+        castle += std::isalpha(static_cast<unsigned char>(ch))
+                ? char(std::islower(static_cast<unsigned char>(ch)) ? std::toupper(ch) : std::tolower(ch)) : ch;
+    std::string ep = parts[3];
+    if (ep != "-") ep[1] = char('1' + ('8' - ep[1]));
+    return board + (parts[1] == "w" ? " b " : " w ") + castle + " " + ep + " " + parts[4] + " " + parts[5];
+}
+
+bool test_eval_mirror() {
+    // Mirroring the board and swapping colours leaves the evaluation unchanged
+    for (int i = 0; RegressionFens[i]; i++) {
+        Position a, b; StateInfo sa, sb;
+        a.setFen(RegressionFens[i], sa);
+        b.setFen(mirrorFen(RegressionFens[i]), sb);
+        if (evaluate(a) != evaluate(b)) {
+            std::cout << "  mirror mismatch on " << RegressionFens[i] << ": "
+                      << evaluate(a) << " vs " << evaluate(b) << "\n";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool test_eval_sanity() {
+    Position pos; StateInfo si;
+    // An attacked piece with the side to move is not scored as lost material
+    pos.setFen("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 3 3", si);
+    ASSERT(std::abs(evaluate(pos)) < 150);
+    // K+R v K is winning, K+N v K is nothing
+    pos.setFen("8/8/4k3/8/8/3KR3/8/8 w - - 0 1", si);   ASSERT(evaluate(pos) > 400);
+    pos.setFen("8/8/4k3/8/8/3KN3/8/8 w - - 0 1", si);   ASSERT(std::abs(evaluate(pos)) < 100);
+    return true;
+}
+
 int main() {
     BB::init();
     Zobrist::init();
@@ -338,6 +503,11 @@ int main() {
     TEST(see_basic);
     TEST(eval_symmetric);
     TEST(tt_basic);
+    TEST(move_resolution);
+    TEST(repetition);
+    TEST(insufficient_material);
+    TEST(eval_mirror);
+    TEST(eval_sanity);
 
     std::cout << "\n=== " << passed << " passed, " << failed << " failed ===\n";
     return (failed == 0) ? 0 : 1;

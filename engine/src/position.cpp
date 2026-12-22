@@ -505,16 +505,20 @@ int Position::see(Move m) const {
 bool Position::seeGe(Move m, int threshold) const {
     Square from = m.from(), to = m.to();
 
-    int value = (m.captured() != NO_PIECE) ? PieceValue[typeOf(m.captured())] : 0;
+    int value = m.isEnPassant() ? PieceValue[PAWN]
+              : (board_[to] != NO_PIECE) ? PieceValue[typeOf(board_[to])] : 0;
     if (m.isPromotion()) value += PieceValue[m.promotion()] - PieceValue[PAWN];
 
     value -= threshold;
     if (value < 0) return false;
 
-    value -= PieceValue[typeOf(m.piece())];
+    // The piece that sits on the target square after the move is the first
+    // thing the opponent can win back (the promoted piece for promotions).
+    value -= m.isPromotion() ? PieceValue[m.promotion()] : PieceValue[typeOf(board_[from])];
     if (value >= 0) return true;
 
     Bitboard occ = pieces() ^ squareBB(from);
+    if (m.isEnPassant()) occ ^= squareBB(makeSquare(fileOf(to), rankOf(from)));
     Bitboard attackers = attackersTo(to, occ);
     Color stm = ~stm_;
 
@@ -559,13 +563,12 @@ int Position::nonPawnMaterial(Color c) const {
 
 bool Position::isRepetition(int count) const {
     int reps = 0;
-    const StateInfo* cur = si_->previous;
-    int limit = si_->pliesFromNull;
-    for (int i = 2; i <= limit && cur; i += 2) {
-        cur = cur->previous;
-        if (!cur) break;
-        cur = cur->previous;
-        if (!cur) break;
+    const StateInfo* cur = si_;
+    // Only positions since the last irreversible move (or null move) can repeat.
+    int limit = std::min(si_->halfMoveClock, si_->pliesFromNull);
+    for (int i = 2; i <= limit; i += 2) {
+        if (!cur->previous || !cur->previous->previous) break;
+        cur = cur->previous->previous;
         if (cur->key == si_->key) {
             if (++reps >= count - 1) return true;
         }
@@ -573,8 +576,15 @@ bool Position::isRepetition(int count) const {
     return false;
 }
 
+// Neither side can possibly deliver mate: K v K, K+minor v K.
+bool Position::insufficientMaterial() const {
+    if (byType_[PAWN] | byType_[ROOK] | byType_[QUEEN]) return false;
+    return popcount(byType_[KNIGHT] | byType_[BISHOP]) <= 1;
+}
+
 bool Position::isDraw() const {
     if (si_->halfMoveClock >= 100) return true;
+    if (insufficientMaterial()) return true;
     return isRepetition(2);
 }
 
@@ -617,75 +627,134 @@ Key Position::computeKey() const {
 }
 
 // ============================================================
-// isPseudoLegal
+// resolveMove / isPseudoLegal
+//
+// Moves that come from the transposition table, the killer slots or the
+// counter-move table were found in a *different* node, and TT moves are stored
+// in 16 bits (from, to, promotion, special flag) with no piece information.
+// resolveMove() checks such a move against the current board with the same
+// rules the generator uses and returns it in the generator's exact encoding
+// (moved piece, captured piece, capture flag), or Move::none() if the move is
+// not pseudo-legal here.  Every move the search plays comes either from the
+// generator or from this function, which is why makeMove() can assume its
+// input is pseudo-legal.
 // ============================================================
 
-bool Position::isPseudoLegal(Move m) const {
-    if (m.isNone() || m.isNull()) return false;
-    Square from = m.from(), to = m.to();
-    Piece p = board_[from];
-    if (p == NO_PIECE || colorOf(p) != stm_) return false;
-    if (pieces(stm_) & squareBB(to)) return false;
+Move Position::resolveMove(Move m) const {
+    if (m.isNone() || m.isNull()) return Move::none();
 
-    PieceType pt = typeOf(p);
+    const Square from = m.from(), to = m.to();
+    if (from == to) return Move::none();
 
-    // Validate special flags against board state to catch TT hash collisions
-    if (m.isEnPassant()) {
-        return pt == PAWN
-            && si_->epSquare != SQ_NONE
-            && to == si_->epSquare;
+    const Piece p = board_[from];
+    if (p == NO_PIECE || colorOf(p) != stm_) return Move::none();
+    if (m.piece() != NO_PIECE && m.piece() != p) return Move::none();
+
+    const Color us = stm_, them = ~us;
+    const PieceType pt = typeOf(p);
+    const Piece target = board_[to];
+    if (target != NO_PIECE && (colorOf(target) == us || typeOf(target) == KING))
+        return Move::none();
+
+    const Bitboard occ = pieces();
+
+    if (pt == PAWN) {
+        if (m.isCastling()) return Move::none();
+
+        const int up       = (us == WHITE) ? 8 : -8;
+        const Rank relFrom = (us == WHITE) ? rankOf(from) : Rank(7 - rankOf(from));
+        const bool toLast  = (us == WHITE) ? rankOf(to) == RANK_8 : rankOf(to) == RANK_1;
+
+        if (m.isEnPassant()) {
+            if (m.isPromotion() || m.isDoublePush()) return Move::none();
+            if (si_->epSquare == SQ_NONE || to != si_->epSquare) return Move::none();
+            if (!(BB::PawnAttacks[us][from] & squareBB(to))) return Move::none();
+            if (board_[int(to) - up] != makePiece(them, PAWN)) return Move::none();
+            return ::makeMove(from, to, p, makePiece(them, PAWN), NO_PIECE_TYPE, MF_EN_PASSANT);
+        }
+
+        if (m.isDoublePush()) {
+            if (m.isPromotion() || relFrom != RANK_2) return Move::none();
+            if (int(to) != int(from) + 2 * up) return Move::none();
+            if (board_[int(from) + up] != NO_PIECE || target != NO_PIECE) return Move::none();
+            return ::makeMove(from, to, p, NO_PIECE, NO_PIECE_TYPE, MF_DOUBLE_PUSH);
+        }
+
+        if (m.isPromotion() != toLast) return Move::none();
+        PieceType promo = NO_PIECE_TYPE;
+        if (toLast) {
+            promo = m.promotion();
+            if (promo < KNIGHT || promo > QUEEN) return Move::none();
+        }
+
+        if (int(to) == int(from) + up) {
+            if (target != NO_PIECE) return Move::none();
+        } else if (BB::PawnAttacks[us][from] & squareBB(to)) {
+            if (target == NO_PIECE) return Move::none();
+        } else {
+            return Move::none();
+        }
+        return ::makeMove(from, to, p, target, promo, toLast ? MF_PROMOTION : MF_NONE);
     }
+
+    // Pieces other than pawns never carry pawn-only flags.
+    if (m.isPromotion() || m.isEnPassant() || m.isDoublePush()) return Move::none();
+
     if (m.isCastling()) {
-        if (pt != KING) return false;
-        bool kingside = fileOf(to) > fileOf(from);
-        int cr_idx = int(stm_) * 2 + (kingside ? 0 : 1);
-        CastlingRights cr = CastlingRights(1 << cr_idx);
-        return canCastle(cr)
-            && board_[CastlingRookFrom[cr_idx]] == makePiece(stm_, ROOK)
-            && !(pieces() & CastlingPath[cr_idx]);
-    }
-    if (m.isDoublePush()) {
-        if (pt != PAWN) return false;
-        Rank startRank = (stm_ == WHITE) ? RANK_2 : RANK_7;
-        if (rankOf(from) != startRank) return false;
-        Square mid = (stm_ == WHITE) ? Square(from + 8) : Square(from - 8);
-        return board_[mid] == NO_PIECE && board_[to] == NO_PIECE;
+        if (pt != KING) return Move::none();
+        const bool kingside = fileOf(to) > fileOf(from);
+        const int cr_idx = int(us) * 2 + (kingside ? 0 : 1);
+        if (from != CastlingKingFrom[cr_idx] || to != CastlingKingTo[cr_idx]) return Move::none();
+        if (!canCastle(CastlingRights(1 << cr_idx))) return Move::none();
+        if (board_[CastlingRookFrom[cr_idx]] != makePiece(us, ROOK)) return Move::none();
+        if (occ & CastlingPath[cr_idx]) return Move::none();
+        // King may not castle out of, through or into check.
+        Bitboard path = CastlingKingPath[cr_idx];
+        while (path)
+            if (isSquareAttacked(popLSB(path), them)) return Move::none();
+        return ::makeMove(from, to, p, NO_PIECE, NO_PIECE_TYPE, MF_CASTLING);
     }
 
-    // Validate piece movement geometry — catches TT moves with wrong piece type
-    int fd = int(fileOf(to)) - int(fileOf(from));
-    int rd = int(rankOf(to)) - int(rankOf(from));
-    int afd = fd < 0 ? -fd : fd;
-    int ard = rd < 0 ? -rd : rd;
+    const Bitboard reach = (pt == KING) ? BB::KingAttacks[from] : BB::attacks(pt, from, occ);
+    if (!(reach & squareBB(to))) return Move::none();
 
+    return ::makeMove(from, to, p, target);
+}
+
+bool Position::givesCheck(Move m) const {
+    const Color us = stm_;
+    const Square from = m.from(), to = m.to();
+    const Square ksq = kingSquare_[~us];
+    const Bitboard kbb = squareBB(ksq);
+
+    Bitboard occ = (pieces() ^ squareBB(from)) | squareBB(to);
+
+    if (m.isCastling()) {
+        const int cr_idx = int(us) * 2 + (fileOf(to) > fileOf(from) ? 0 : 1);
+        occ = (occ ^ squareBB(CastlingRookFrom[cr_idx])) | squareBB(CastlingRookTo[cr_idx]);
+        return (BB::rookAttacks(CastlingRookTo[cr_idx], occ) & kbb) != 0;
+    }
+    if (m.isEnPassant())
+        occ ^= squareBB(makeSquare(fileOf(to), rankOf(from)));
+
+    // Direct check from the destination square
+    const PieceType pt = m.isPromotion() ? m.promotion() : typeOf(board_[from]);
     switch (pt) {
-    case PAWN: {
-        int forward = (stm_ == WHITE) ? rd : -rd;
-        if (forward <= 0 || forward > 2 || afd > 1) return false;
-        if (afd == 1 && board_[to] == NO_PIECE) return false; // diagonal requires capture
-        if (afd == 0 && board_[to] != NO_PIECE) return false; // push requires empty square
-        break;
-    }
-    case KNIGHT:
-        if (!((afd == 1 && ard == 2) || (afd == 2 && ard == 1))) return false;
-        break;
-    case BISHOP:
-        if (afd != ard) return false;
-        if (BB::Between[from][to] & pieces()) return false;
-        break;
-    case ROOK:
-        if (afd != 0 && ard != 0) return false;
-        if (BB::Between[from][to] & pieces()) return false;
-        break;
-    case QUEEN:
-        if (afd != 0 && ard != 0 && afd != ard) return false;
-        if (BB::Between[from][to] & pieces()) return false;
-        break;
-    case KING:
-        if (afd > 1 || ard > 1) return false;
-        break;
-    default: break;
+        case PAWN:   if (BB::PawnAttacks[us][to] & kbb) return true; break;
+        case KNIGHT: if (BB::KnightAttacks[to] & kbb)   return true; break;
+        case BISHOP: if (BB::bishopAttacks(to, occ) & kbb) return true; break;
+        case ROOK:   if (BB::rookAttacks(to, occ) & kbb)   return true; break;
+        case QUEEN:  if ((BB::bishopAttacks(to, occ) | BB::rookAttacks(to, occ)) & kbb) return true; break;
+        default: break;
     }
 
-    return true;
+    // Discovered check: one of our other sliders now sees the king
+    const Bitboard others = pieces(us) & ~squareBB(from);
+    if (BB::bishopAttacks(ksq, occ) & others & (byType_[BISHOP] | byType_[QUEEN])) return true;
+    if (BB::rookAttacks(ksq, occ)   & others & (byType_[ROOK]   | byType_[QUEEN])) return true;
+    return false;
+}
+
+bool Position::isPseudoLegal(Move m) const {
+    return !resolveMove(m).isNone();
 }

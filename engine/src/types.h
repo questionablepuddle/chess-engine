@@ -69,6 +69,12 @@ constexpr int VALUE_INFINITE = 32001;
 constexpr int VALUE_NONE    = 32002;
 constexpr int MATE_IN_MAX_PLY = VALUE_MATE - 256;
 
+// Tablebase-proven win/loss: decisive, but kept below real mate scores so a
+// forced mate found by search ranks higher and "mate in N" output refers only
+// to mates the search has actually seen.
+constexpr int VALUE_TB_WIN       = 30000;
+constexpr int TB_WIN_IN_MAX_PLY  = VALUE_TB_WIN - 256;
+
 // Material values (centipawns)
 constexpr int PieceValue[PIECE_TYPE_NB] = {
     0,   // NO_PIECE_TYPE

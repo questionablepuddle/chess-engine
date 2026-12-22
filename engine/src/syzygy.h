@@ -20,11 +20,11 @@ bool init(const std::string& path);
 
 // Probe WDL during search.
 // Returns a score from the side-to-move's perspective:
-//   +VALUE_MATE-200  win     (TB_WIN)
+//   +2               win     (TB_WIN)
 //   +1               cursed win (TB_CURSED_WIN, 50-move draw possible)
 //    0               draw    (TB_DRAW)
 //   -1               blessed loss (TB_BLESSED_LOSS)
-//   -VALUE_MATE+200  loss    (TB_LOSS)
+//   -2               loss    (TB_LOSS)
 // Returns VALUE_NONE if the probe failed or conditions are not met.
 // Should only be called for positions with <= MaxPieces pieces, no castling.
 int probeWDL(const Position& pos);

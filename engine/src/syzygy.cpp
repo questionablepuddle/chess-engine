@@ -54,11 +54,11 @@ int probeWDL(const Position& pos) {
     if (wdl == TB_RESULT_FAILED) return VALUE_NONE;
 
     switch (wdl) {
-        case TB_WIN:          return  VALUE_MATE - 200;
+        case TB_WIN:          return  2;
         case TB_CURSED_WIN:   return  1;
-        case TB_DRAW:         return  VALUE_DRAW;
+        case TB_DRAW:         return  0;
         case TB_BLESSED_LOSS: return -1;
-        case TB_LOSS:         return -(VALUE_MATE - 200);
+        case TB_LOSS:         return -2;
         default:              return  VALUE_NONE;
     }
 }
@@ -102,7 +102,7 @@ Move probeRoot(const Position& pos, int& score) {
 
     // Map WDL + DTZ to a search score from the side-to-move perspective
     if (wdl == TB_WIN)
-        score = VALUE_MATE - 200 - static_cast<int>(dtz);
+        score = VALUE_TB_WIN - static_cast<int>(dtz);
     else if (wdl == TB_CURSED_WIN)
         score = 1;
     else if (wdl == TB_DRAW)
@@ -110,7 +110,7 @@ Move probeRoot(const Position& pos, int& score) {
     else if (wdl == TB_BLESSED_LOSS)
         score = -1;
     else // TB_LOSS
-        score = -(VALUE_MATE - 200 - static_cast<int>(dtz));
+        score = -(VALUE_TB_WIN - static_cast<int>(dtz));
 
     // Find the legal move that matches the from/to/promotion returned by Fathom
     MoveList list;

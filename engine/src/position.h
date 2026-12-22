@@ -99,9 +99,22 @@ public:
     bool isLegal(Move m) const;
     bool isPseudoLegal(Move m) const;
 
+    // Validate a move that came from the TT / killers / counter-move table
+    // against this position and return it in the generator's encoding
+    // (Move::none() if it is not pseudo-legal here).
+    Move resolveMove(Move m) const;
+
+    // Does this (pseudo-legal) move give check?  Lets search decide about
+    // extensions and pruning before the move is made.
+    bool givesCheck(Move m) const;
+
+    // Piece captured by the move that led to this position (NO_PIECE if none)
+    Piece capturedPiece() const { return si_->capturedPiece; }
+
     // ---- Game state ----
     bool isDraw() const;           // 50-move or repetition
     bool isRepetition(int count = 2) const;
+    bool insufficientMaterial() const;
 
     // ---- Debug: recompute key from board state ----
     Key computeKey() const;

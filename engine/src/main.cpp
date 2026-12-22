@@ -7,7 +7,6 @@
 #include <string>
 #include <csignal>
 #include <unistd.h>
-#include <sys/resource.h>
 
 static void crashHandler(int sig) {
     const char prefix[] = "ENGINE CRASH: signal ";
@@ -26,17 +25,7 @@ int main(int argc, char* argv[]) {
     std::signal(SIGSEGV, crashHandler);
     std::signal(SIGABRT, crashHandler);
     std::signal(SIGFPE,  crashHandler);
-
-    // Raise the stack limit to 64 MB to guard against deep-search stack overflow.
-    struct rlimit rl;
-    if (getrlimit(RLIMIT_STACK, &rl) == 0) {
-        const rlim_t target = 64UL * 1024 * 1024;
-        if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < target) {
-            rl.rlim_cur = (rl.rlim_max == RLIM_INFINITY || rl.rlim_max >= target)
-                        ? target : rl.rlim_max;
-            setrlimit(RLIMIT_STACK, &rl);
-        }
-    }
+    std::signal(SIGBUS,  crashHandler);
 
     // Initialize all subsystems
     BB::init();

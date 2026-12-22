@@ -1,0 +1,7 @@
+{
+  "name": "quantumchess-app",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local app to play and review games against the QuantumChess engine",
+  "scripts": { "start": "node server.js" }
+}

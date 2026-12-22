@@ -7,9 +7,11 @@
 #include "syzygy.h"
 #include <iostream>
 #include <sstream>
+#include <algorithm>
 #include <string>
 #include <thread>
 #include <atomic>
+#include <pthread.h>
 
 namespace UCI {
 
@@ -20,7 +22,7 @@ static constexpr int MAX_GAME_PLY = 1024;
 // ============================================================
 
 void printId() {
-    std::cout << "id name QuantumChess 1.0\n";
+    std::cout << "id name QuantumChess 2.0\n";
     std::cout << "id author QuantumChess Team\n";
     std::cout << "option name Hash type spin default 64 min 1 max 32768\n";
     std::cout << "option name Threads type spin default 1 min 1 max 512\n";
@@ -76,9 +78,12 @@ void parsePosition(const std::string& line, Position& pos, StateInfo* states, in
         if (found.isNone()) continue; // skip invalid move strings
 
         if (stateIdx >= MAX_GAME_PLY) {
-            // Shift states
-            states[0] = states[stateIdx - 1];
-            stateIdx = 1;
+            // Out of room: restart the history from the current position
+            std::string cur = pos.fen();
+            stateIdx = 0;
+            pos.setFen(cur, states[stateIdx++]);
+            found = pos.resolveMove(found);
+            if (found.isNone()) continue;
         }
         pos.makeMove(found, states[stateIdx++]);
     }
@@ -102,6 +107,7 @@ SearchLimits parseGo(const std::string& line) {
         else if (token == "movestogo") ss >> limits.movestogo;
         else if (token == "depth")     ss >> limits.depth;
         else if (token == "movetime")  ss >> limits.movetime;
+        else if (token == "nodes")     ss >> limits.nodes;
         else if (token == "infinite")  limits.infinite = true;
         else if (token == "ponder")    limits.ponder = true;
         else if (token == "searchmoves") {
@@ -133,25 +139,96 @@ static const char* BenchFens[] = {
 };
 
 static void bench() {
-    int totalNodes = 0;
+    int64_t totalNodes = 0;
     auto start = Clock::now();
     Position pos;
-    StateInfo states[MAX_GAME_PLY];
+    static StateInfo benchState;
     for (int i = 0; BenchFens[i]; i++) {
-        pos.setFen(BenchFens[i], states[0]);
+        pos.setFen(BenchFens[i], benchState);
 
         SearchLimits limits;
-        limits.depth = 13;
+        limits.depth = 11;
 
         TT.clear();
+        Search::clearHistory();
         SearchResult result = Search::go(pos, limits);
-        totalNodes += 1; // placeholder
+        totalNodes += result.nodes;
         std::cout << "bestmove " << moveName(result.bestMove) << "\n";
     }
 
     int64_t ms = elapsed(start);
-    std::cout << "\n=== Bench: " << totalNodes << " nodes in "
-              << ms << " ms ===\n";
+    std::cout << "\n=== Bench: " << totalNodes << " nodes in " << ms << " ms, "
+              << (ms > 0 ? totalNodes * 1000 / ms : 0) << " nps ===\n";
+}
+
+// ============================================================
+// Search thread
+//
+// The search runs on its own thread with an explicitly sized stack.  The
+// main thread's stack cannot be grown at run time on macOS, and a deep
+// recursion there ends in SIGBUS/SIGSEGV with no way to report it.  Running
+// on a separate thread also keeps the UCI loop responsive to "stop".
+// ============================================================
+
+#ifndef SEARCH_STACK_BYTES
+#define SEARCH_STACK_BYTES (64UL * 1024 * 1024)
+#endif
+
+struct SearchJob {
+    Position*    pos;
+    SearchLimits limits;
+};
+
+static SearchJob  job_;
+static pthread_t  searchThread_;
+static bool       searchRunning_ = false;
+
+static void runSearch() {
+    SearchResult result = Search::go(*job_.pos, job_.limits);
+    if (result.bestMove.isNone()) {
+        std::cout << "bestmove (none)\n";
+    } else {
+        std::cout << "bestmove " << moveName(result.bestMove);
+        if (!result.ponderMove.isNone())
+            std::cout << " ponder " << moveName(result.ponderMove);
+        std::cout << "\n";
+    }
+    std::cout.flush();
+}
+
+static void* searchEntry(void*) {
+    try {
+        runSearch();
+    } catch (const std::exception& e) {
+        std::cerr << "ENGINE EXCEPTION in search: " << e.what() << "\n";
+        std::cout << "bestmove (none)\n" << std::flush;
+    } catch (...) {
+        std::cerr << "ENGINE EXCEPTION in search: unknown\n";
+        std::cout << "bestmove (none)\n" << std::flush;
+    }
+    return nullptr;
+}
+
+// Block until the running search (if any) has printed its bestmove.
+static void waitForSearch() {
+    if (!searchRunning_) return;
+    pthread_join(searchThread_, nullptr);
+    searchRunning_ = false;
+}
+
+static void startSearch(Position& pos, const SearchLimits& limits) {
+    waitForSearch();
+    job_.pos    = &pos;
+    job_.limits = limits;
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, SEARCH_STACK_BYTES);
+    int rc = pthread_create(&searchThread_, &attr, searchEntry, nullptr);
+    pthread_attr_destroy(&attr);
+
+    if (rc == 0) searchRunning_ = true;
+    else         runSearch();          // could not start a thread: search inline
 }
 
 // ============================================================
@@ -176,11 +253,21 @@ void loop() {
 
         try {
 
+        // Everything except "stop" / "isready" needs the previous search finished.
+        if (token == "stop") {
+            Search::stop();
+            waitForSearch();
+            continue;
+        }
+        if (token == "isready") {
+            std::cout << "readyok\n" << std::flush;
+            continue;
+        }
+        if (token == "quit") Search::stop();
+        waitForSearch();
+
         if (token == "uci") {
             printId();
-
-        } else if (token == "isready") {
-            std::cout << "readyok\n";
 
         } else if (token == "ucinewgame") {
             Search::clearHistory();
@@ -204,15 +291,7 @@ void loop() {
                 }
             }
 
-            SearchResult result = Search::go(pos, limits);
-            std::cout << "bestmove " << moveName(result.bestMove);
-            if (!result.ponderMove.isNone())
-                std::cout << " ponder " << moveName(result.ponderMove);
-            std::cout << "\n";
-            std::cout.flush();
-
-        } else if (token == "stop") {
-            Search::stop();
+            startSearch(pos, limits);
 
         } else if (token == "ponderhit") {
             // For now: stop pondering (just continue searching)
@@ -226,7 +305,7 @@ void loop() {
                 value += (value.empty() ? "" : " ") + token;
 
             if (name == "Hash") {
-                Search::resizeTT(std::stoul(value));
+                Search::resizeTT(std::clamp<size_t>(std::stoul(value), 1, 32768));
             } else if (name == "BookFile") {
                 Book.load(value);
             } else if (name == "NNUEFile") {
@@ -242,7 +321,6 @@ void loop() {
             }
 
         } else if (token == "quit") {
-            Search::stop();
             break;
 
         } else if (token == "bench") {
@@ -290,7 +368,7 @@ void loop() {
                 info.bishops[0].mg, info.bishops[0].eg,
                 info.bishops[1].mg, info.bishops[1].eg,
                 taper({info.bishops[0].mg - info.bishops[1].mg, info.bishops[0].eg - info.bishops[1].eg}));
-            std::printf("%-16s %6d %6d %6d %6d %6d\n", "Coordination",
+            std::printf("%-16s %6d %6d %6d %6d %6d\n", "Pieces/endgame",
                 info.coordination[0].mg, info.coordination[0].eg,
                 info.coordination[1].mg, info.coordination[1].eg,
                 taper({info.coordination[0].mg - info.coordination[1].mg, info.coordination[0].eg - info.coordination[1].eg}));
@@ -311,6 +389,10 @@ void loop() {
             std::cout.flush();
         }
     }
+
+    // stdin closed or "quit": let a running search finish and report its move
+    if (searchRunning_ && job_.limits.infinite) Search::stop();
+    waitForSearch();
 }
 
 } // namespace UCI

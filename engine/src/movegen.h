@@ -36,7 +36,10 @@ struct MoveList {
 };
 
 // ============================================================
-// Full move generation (generates all pseudo-legal moves)
+// Move generation (pseudo-legal; filter with Position::isLegal)
+//   generateCaptures : captures, en passant and queen promotions
+//   generateQuiets   : every other move
+//   generateAllMoves : both
 // ============================================================
 
 void generateAllMoves(const Position& pos, MoveList& list);
@@ -91,19 +94,21 @@ public:
 
     bool  inCheck() const { return inCheck_; }
 
+    // The TT move after validation against the board (generator encoding)
+    Move  ttMove() const { return ttMove_; }
+
 private:
+    static constexpr int MAX_BAD = 32;
+
     const Position& pos_;
     const History*  history_;
-    MoveList        captures_;
-    MoveList        quiets_;
-    MoveList        badCaptures_;
-    int             captureIdx_ = 0;
-    int             quietIdx_   = 0;
-    int             badCapIdx_  = 0;
+    MoveList        list_;            // reused: tactical moves, then quiets
+    Move            bad_[MAX_BAD];    // captures that lose material (SEE < 0)
+    int             badCount_ = 0;
+    int             idx_      = 0;
     GenStage        stage_;
     Move            ttMove_;
     Move            killer1_, killer2_, counter_;
-    int             depth_;
     bool            inCheck_;
 
     void scoreCaptures();

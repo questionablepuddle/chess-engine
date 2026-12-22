@@ -12,7 +12,7 @@
 // ============================================================
 
 struct SearchStack {
-    static constexpr int MAX_PLY = 246;
+    static constexpr int MAX_PLY = 128;
 
     Move     currentMove     = Move::none();
     Move     excludedMove    = Move::none();  // for singular extension
@@ -37,6 +37,7 @@ struct SearchLimits {
     int  movestogo = 0;
     int  depth     = 0;    // 0 = unlimited
     int  movetime  = 0;    // ms, 0 = not set
+    int64_t nodes  = 0;    // 0 = unlimited
     bool infinite  = false;
     bool ponder    = false;
     std::vector<std::string> searchMoves; // UCI move strings; empty = all moves
@@ -51,6 +52,7 @@ struct SearchResult {
     Move  ponderMove = Move::none();
     int   score     = 0;
     int   depth     = 0;
+    int64_t nodes   = 0;
 };
 
 // ============================================================
@@ -107,18 +109,34 @@ private:
     int staticEval(const Position& pos, SearchStack* ss);
 
     // Update history on a beta cutoff
-    void updateHistories(Position& pos, Move bestMove, int depth, int ply,
-                         SearchStack* ss, Move* quiets, int quietCount,
-                         Move* captures, int captureCount);
+    void updateHistories(const Position& pos, Move bestMove, int depth, int ply,
+                         SearchStack* ss, const Move* quiets, int quietCount,
+                         const Move* captures, int captureCount);
 
     const SearchLimits* limits_ = nullptr;
 
-    // Check if we should stop searching
-    bool shouldStop() const {
-        if (!stop_) return false;
-        if (stop_->load(std::memory_order_relaxed)) return true;
-        if (id_ == 0 && tm_) return tm_->shouldStop();
+    // Root bookkeeping
+    std::vector<Move> rootMoves_;      // legal root moves after the "searchmoves" filter
+    Move  rootBestMove_  = Move::none();
+    int   rootBestScore_ = 0;
+    int   rootDepth_     = 0;
+    bool  stopped_       = false;
+
+    bool rootAllowed(Move m) const {
+        for (Move r : rootMoves_) if (r == m) return true;
         return false;
+    }
+
+    // Poll the clock / stop flag every 2048 nodes (not every node)
+    bool checkStop() {
+        if (stopped_) return true;
+        if ((nodes_ & 2047) == 0) {
+            if ((stop_ && stop_->load(std::memory_order_relaxed))
+                || (id_ == 0 && tm_ && tm_->shouldStop())
+                || (limits_ && limits_->nodes > 0 && nodes_ >= limits_->nodes))
+                stopped_ = true;
+        }
+        return stopped_;
     }
 };
 
